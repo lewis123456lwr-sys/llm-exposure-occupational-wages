@@ -1,0 +1,451 @@
+---
+title: "Honor Project: Occupational Wages, and Inequality (2022–2025)"
+author: "Lewis Liu"
+date: "`r Sys.Date()`"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# Research Questions & Hypotheses
+
+* **Question 1 (2025 Wage Levels & LLM Exposure):** Do Large Language Models (LLMs) primarily impact lower-income foundational jobs or high-income cognitive roles in the 2025 labor market?
+  * *$H_0$:* $\mu_{\text{High}} - \mu_{\text{Low}} = 0$ vs. *$H_1$:* $\mu_{\text{High}} - \mu_{\text{Low}} > 0$.
+* **Question 2 (Inflation-Beating Proportions & Rates of Change Across Collar Tiers):** What proportion of occupations in each of the three collar tiers (`Blue_Collar`, `White_Collar`, `Gold_Collar`) beat annual US CPI inflation between 2022 and 2025, and what is the rate of change in these proportions?
+* **Question 3 (2025 Within-Occupation Wage Inequality):** Is higher LLM exposure associated with a wider internal wage gap (P90/P10 ratio) within the same occupation in 2025?
+* **Question 4 (Mechanism of Inequality — Bottom Floor vs. Top-End Ceiling):** Is the wider within-occupation inequality in high-AI-exposure occupations driven by bottom-end (P10) stagnation or top-end (P90) expansion, and does AI raise the occupational wage ceiling?
+
+---
+
+# 1. Load Packages & Data Cleaning (2022–2025)
+
+```{r load-and-clean}
+library(readxl)
+library(dplyr)
+library(ggplot2)
+library(knitr)
+
+# Load raw datasets across 2022, 2023, 2024, and 2025
+ai_data <- read_excel("Language Modeling AIOE and AIIE.xlsx", 
+                      sheet = "LM AIOE")
+w22_raw <- read_excel("national_M2022_dl.xlsx", 
+                      na = c("", "NA", "*", "#"))
+w23_raw <- read_excel("national_M2023_dl.xlsx", 
+                      na = c("", "NA", "*", "#"))
+w24_raw <- read_excel("national_M2024_dl.xlsx", 
+                      na = c("", "NA", "*", "#"))
+w25_raw <- read_excel("national_M2025_dl.xlsx", 
+                      na = c("", "NA", "*"))
+# Prepare 2022 baseline metrics
+d22 <- w22_raw %>%
+  filter(O_GROUP == "detailed") %>%
+  select(OCC_CODE, A_MEDIAN, TOT_EMP, A_PCT10, A_PCT90) %>%
+  mutate(
+    WAGE_2022 = as.numeric(A_MEDIAN),
+    EMP_2022  = as.numeric(TOT_EMP),
+    P10_2022  = as.numeric(A_PCT10),
+    P90_2022  = as.numeric(A_PCT90)
+  ) %>%
+  select(OCC_CODE, WAGE_2022, EMP_2022, P10_2022, P90_2022)
+
+# Prepare 2023 median wage
+d23 <- w23_raw %>%
+  filter(O_GROUP == "detailed") %>%
+  select(OCC_CODE, A_MEDIAN) %>%
+  mutate(WAGE_2023 = as.numeric(A_MEDIAN)) %>%
+  select(OCC_CODE, WAGE_2023)
+
+# Prepare 2024 median wage
+d24 <- w24_raw %>%
+  filter(O_GROUP == "detailed") %>%
+  select(OCC_CODE, A_MEDIAN) %>%
+  mutate(WAGE_2024 = as.numeric(A_MEDIAN)) %>%
+  select(OCC_CODE, WAGE_2024)
+
+# Official US BLS CPI-U 12-month inflation rates (May-to-May matching OEWS schedule)
+cpi_22_23 <- 4.0
+cpi_23_24 <- 3.3
+cpi_24_25 <- 2.4
+cpi_22_25 <- ((1 + cpi_22_23/100) * (1 + cpi_23_24/100) * (1 + cpi_24_25/100) - 1) * 100
+
+# Clean 2025 main dataset and merge all years
+project_df <- w25_raw %>%
+  filter(O_GROUP == "detailed") %>%
+  mutate(
+    Top_Coded_25  = ifelse(!is.na(A_PCT90) & A_PCT90 == "#", "Top_Coded (>$239.2k)", "Standard"),
+    MED_WAGE_2025 = as.numeric(A_MEDIAN),
+    TOT_EMP_2025  = as.numeric(TOT_EMP),
+    A_PCT90_2025  = as.numeric(A_PCT90),
+    A_PCT10_2025  = as.numeric(A_PCT10)
+  ) %>%
+  filter(!is.na(MED_WAGE_2025)) %>%
+  inner_join(ai_data, by = c("OCC_CODE" = "SOC Code")) %>%
+  left_join(d22, by = "OCC_CODE") %>%
+  left_join(d23, by = "OCC_CODE") %>%
+  left_join(d24, by = "OCC_CODE") %>%
+  mutate(
+    Occupation_Name = `Occupation Title`,
+    AI_Exposure     = `Language Modeling AIOE`,
+    
+    # Categorical groupings
+    Wage_Group      = ifelse(MED_WAGE_2025 >= median(MED_WAGE_2025), "High", "Low"),
+    Exposure_Level  = ifelse(AI_Exposure > 0, "High_AI", "Low_AI"),
+    
+    # Classify 2-digit SOC major groups into Blue, White, and Gold Collar tiers
+    SOC_2 = substr(OCC_CODE, 1, 2),
+    Collar_Type = factor(
+      case_when(
+        SOC_2 %in% c("11","13","15","17","19","23","29") ~ "Gold_Collar",
+        SOC_2 %in% c("21","25","27","41","43")           ~ "White_Collar",
+        TRUE                                             ~ "Blue_Collar"
+      ),
+      levels = c("Blue_Collar", "White_Collar", "Gold_Collar")
+    ),
+    
+    # Question 2 variables: Annual & cumulative nominal wage growth (%)
+    Wage_Growth_22_23 = (WAGE_2023 - WAGE_2022) / WAGE_2022 * 100,
+    Wage_Growth_23_24 = (WAGE_2024 - WAGE_2023) / WAGE_2023 * 100,
+    Wage_Growth_24_25 = (MED_WAGE_2025 - WAGE_2024) / WAGE_2024 * 100,
+    Wage_Growth_22_25 = (MED_WAGE_2025 - WAGE_2022) / WAGE_2022 * 100,
+    
+    # Question 2 binary indicators: Did the occupation beat CPI inflation? (1 = Yes, 0 = No)
+    Beat_CPI_22_23 = ifelse(Wage_Growth_22_23 > cpi_22_23, 1, 0),
+    Beat_CPI_23_24 = ifelse(Wage_Growth_23_24 > cpi_23_24, 1, 0),
+    Beat_CPI_24_25 = ifelse(Wage_Growth_24_25 > cpi_24_25, 1, 0),
+    Beat_CPI_22_25 = ifelse(Wage_Growth_22_25 > cpi_22_25, 1, 0),
+    
+    # Question 2 real wage growth (Nominal Wage Growth - Cumulative CPI)
+    Real_Wage_Growth_22_25 = Wage_Growth_22_25 - cpi_22_25,
+    
+    # Question 3 variable: 2025 within-occupation P90/P10 wage ratio
+    Wage_Ratio_90_10  = A_PCT90_2025 / A_PCT10_2025,
+    
+    # Question 4 variables: 2022-2025 bottom (P10) vs. top (P90) wage growth (%)
+    P10_Growth_22_25  = (A_PCT10_2025 - P10_2022) / P10_2022 * 100,
+    P90_Growth_22_25  = (A_PCT90_2025 - P90_2022) / P90_2022 * 100
+  )
+
+kable(
+  head(project_df %>% select(OCC_CODE, Occupation_Name, MED_WAGE_2025, AI_Exposure, Collar_Type), 5),
+  caption = "Preview of Cleaned 2025 Occupational Dataset (First 5 Rows)"
+)
+```
+
+---
+
+# Question 1: 2025 Wage Levels
+
+```{r q1-eda}
+# Summary statistics of AI exposure by 2025 median wage group
+q1_summary <- project_df %>%
+  group_by(Wage_Group) %>%
+  summarise(
+    Count           = n(),
+    Mean_Exposure   = round(mean(AI_Exposure), 3),
+    SD_Exposure     = round(sd(AI_Exposure), 3),
+    Median_Exposure = round(median(AI_Exposure), 3)
+  )
+kable(q1_summary, caption = "Question 1: Summary Statistics of LLM Exposure by 2025 Wage Group")
+
+# Plot 1.1: Scatter plot with linear regression trend line
+ggplot(project_df, aes(x = MED_WAGE_2025, y = AI_Exposure)) +
+  geom_point(alpha = 0.4, color = "steelblue") +
+  geom_smooth(method = "lm", color = "darkred") +
+  labs(
+    title = "Q1: 2025 Median Annual Wage vs. LLM Occupational Exposure",
+    x = "2025 Median Annual Wage ($)",
+    y = "LLM Exposure Score (AIOE)"
+  ) +
+  theme_minimal()
+
+# Plot 1.2: Boxplot comparing AI exposure distribution by income group
+ggplot(project_df, aes(x = Wage_Group, y = AI_Exposure, fill = Wage_Group)) +
+  geom_boxplot() +
+  labs(
+    title = "Q1: Distribution of LLM Exposure by 2025 Income Group",
+    x = "Wage Group (Split at 2025 Median Wage)",
+    y = "LLM Exposure Score (AIOE)"
+  ) +
+  theme_minimal()
+
+# Plot 1.3: Mosaic plot of Wage Group vs. AI Exposure Level
+mosaicplot(
+  table(project_df$Wage_Group, project_df$Exposure_Level),
+  main = "Q1 Mosaic Plot: 2025 Wage Group vs. LLM Exposure Level",
+  xlab = "Wage Group",
+  ylab = "LLM Exposure Level",
+  color = c("lightblue", "salmon")
+)
+```
+
+```{r q1-test-and-regression}
+# 1,000-iteration permutation test for difference in mean AI exposure (High - Low)
+obs_diff_q1 <- mean(project_df$AI_Exposure[project_df$Wage_Group == "High"]) - 
+               mean(project_df$AI_Exposure[project_df$Wage_Group == "Low"])
+
+set.seed(180)
+null_diffs_q1 <- numeric(1000)
+for (i in 1:1000) {
+  shuffled_labels <- sample(project_df$Wage_Group)
+  null_diffs_q1[i] <- mean(project_df$AI_Exposure[shuffled_labels == "High"]) - 
+                      mean(project_df$AI_Exposure[shuffled_labels == "Low"])
+}
+
+ggplot(data.frame(diff = null_diffs_q1), aes(x = diff)) +
+  geom_histogram(bins = 30, fill = "gray75", color = "white") +
+  geom_vline(xintercept = obs_diff_q1, color = "red", linewidth = 1.2) +
+  labs(
+    title = "Q1 Null Distribution of Mean AI Exposure Difference (1,000 Shuffles)",
+    subtitle = "Red vertical line indicates the observed difference in 2025 data",
+    x = "Simulated Difference in Mean AI Exposure (High - Low)",
+    y = "Frequency"
+  ) +
+  theme_minimal()
+
+p_val_q1 <- mean(null_diffs_q1 >= obs_diff_q1)
+cat("Q1 Observed Mean Diff (2025):", round(obs_diff_q1, 4), "| One-sided p-value:", p_val_q1, "\n")
+
+# Simple linear regression and income predictions ($40,000 vs. $100,000)
+lm_q1 <- lm(AI_Exposure ~ MED_WAGE_2025, data = project_df)
+summary(lm_q1)
+
+target_wages <- data.frame(MED_WAGE_2025 = c(40000, 100000))
+pred_table <- data.frame(
+  Annual_Wage           = c("$40,000", "$100,000"),
+  Predicted_AI_Exposure = round(predict(lm_q1, newdata = target_wages), 3)
+)
+kable(pred_table, caption = "Q1: Predicted LLM Exposure at Specific 2025 Income Levels")
+
+# Residual plot for linearity and constant variance diagnostics
+ggplot(data.frame(fitted = fitted(lm_q1), resid = resid(lm_q1)), aes(x = fitted, y = resid)) +
+  geom_point(alpha = 0.4) +
+  geom_hline(yintercept = 0, color = "red", linetype = "dashed") +
+  labs(
+    title = "Q1 Residuals vs. Fitted Values (2025 Model)",
+    x = "Fitted Values",
+    y = "Residuals"
+  ) +
+  theme_minimal()
+```
+
+
+# Question 2: Inflation-Beating Proportions & Rates of Change Across Collar Tiers
+
+```{r q2-inflation-analysis}
+# Table 2A: Proportion (%) of occupations beating CPI inflation by Collar Tier across years
+q2_prop_table <- project_df %>%
+  group_by(Collar_Type) %>%
+  summarise(
+    N_Occs        = sum(!is.na(Beat_CPI_24_25)),
+    Pct_2022_2023 = round(mean(Beat_CPI_22_23, na.rm = TRUE) * 100, 2),
+    Pct_2023_2024 = round(mean(Beat_CPI_23_24, na.rm = TRUE) * 100, 2),
+    Pct_2024_2025 = round(mean(Beat_CPI_24_25, na.rm = TRUE) * 100, 2),
+    Pct_3Yr_Cumul = round(mean(Beat_CPI_22_25, na.rm = TRUE) * 100, 2)
+  )
+kable(q2_prop_table, caption = "Question 2A: Proportion (%) of Occupations Beating Annual US CPI Inflation")
+
+# Table 2B: Rate of Change in Inflation-Beating Proportion (Percentage-Point & Relative % Change)
+q2_roc_table <- q2_prop_table %>%
+  mutate(
+    Change_23_24_pp   = round(Pct_2023_2024 - Pct_2022_2023, 2),
+    Rel_Rate_23_24    = round((Pct_2023_2024 - Pct_2022_2023) / Pct_2022_2023 * 100, 2),
+    Change_24_25_pp   = round(Pct_2024_2025 - Pct_2023_2024, 2),
+    Rel_Rate_24_25    = round((Pct_2024_2025 - Pct_2023_2024) / Pct_2023_2024 * 100, 2),
+    Total_Change_pp   = round(Pct_2024_2025 - Pct_2022_2023, 2),
+    Total_Rel_Rate    = round((Pct_2024_2025 - Pct_2022_2023) / Pct_2022_2023 * 100, 2)
+  ) %>%
+  select(Collar_Type, Change_23_24_pp, Rel_Rate_23_24, Change_24_25_pp, Rel_Rate_24_25, Total_Change_pp, Total_Rel_Rate)
+
+kable(q2_roc_table, caption = "Question 2B: Rate of Change in Inflation-Beating Share (pp and Relative %)")
+
+# Plot 2.1: Trajectory of inflation-beating proportions across the 3 collar tiers
+plot_q2_df <- data.frame(
+  Collar_Type = rep(q2_prop_table$Collar_Type, times = 3),
+  Period = factor(
+    rep(c("2022-2023 (CPI 4.0%)", "2023-2024 (CPI 3.3%)", "2024-2025 (CPI 2.4%)"), each = 3),
+    levels = c("2022-2023 (CPI 4.0%)", "2023-2024 (CPI 3.3%)", "2024-2025 (CPI 2.4%)")
+  ),
+  Beat_Pct = c(
+    q2_prop_table$Pct_2022_2023,
+    q2_prop_table$Pct_2023_2024,
+    q2_prop_table$Pct_2024_2025
+  )
+)
+
+ggplot(plot_q2_df, aes(x = Period, y = Beat_Pct, group = Collar_Type, color = Collar_Type)) +
+  geom_line(linewidth = 1.2) +
+  geom_point(size = 3) +
+  labs(
+    title = "Q2: Share of Occupations Beating Annual Inflation by Collar Tier (2022–2025)",
+    subtitle = "White- and Gold-Collar occupations rebounded in 2024–2025 while Blue-Collar declined",
+    x = "Survey Period (with Annual US CPI-U Inflation Benchmark)",
+    y = "Occupations Beating Inflation (%)",
+    color = "Collar Tier"
+  ) +
+  theme_minimal()
+
+# Plot 2.2: Mosaic plot of Collar Tier vs. Beating Inflation in 2024-2025
+mosaicplot(
+  table(project_df$Collar_Type, ifelse(project_df$Beat_CPI_24_25 == 1, "Beat_CPI", "Below_CPI")),
+  main = "Q2 Mosaic Plot: Collar Tier vs. Beating Inflation (2024–2025)",
+  xlab = "Collar Tier",
+  ylab = "Inflation Performance (vs. 2.4% CPI)",
+  color = c("lightgreen", "salmon")
+)
+
+# Permutation test: Did Gold_Collar beat inflation at a significantly higher rate than Blue_Collar in 2024-2025?
+df_q2_sub <- project_df %>% filter(Collar_Type %in% c("Gold_Collar", "Blue_Collar"), !is.na(Beat_CPI_24_25))
+obs_beat_diff <- mean(df_q2_sub$Beat_CPI_24_25[df_q2_sub$Collar_Type == "Gold_Collar"]) - 
+                 mean(df_q2_sub$Beat_CPI_24_25[df_q2_sub$Collar_Type == "Blue_Collar"])
+
+set.seed(180)
+null_beat_diffs <- numeric(1000)
+for (i in 1:1000) {
+  shuffled_tier <- sample(df_q2_sub$Collar_Type)
+  null_beat_diffs[i] <- mean(df_q2_sub$Beat_CPI_24_25[shuffled_tier == "Gold_Collar"]) - 
+                        mean(df_q2_sub$Beat_CPI_24_25[shuffled_tier == "Blue_Collar"])
+}
+cat("Q2 2024-2025 Gold vs. Blue Inflation-Beating Diff:", round(obs_beat_diff * 100, 2), "pp | p-value:", 
+    mean(abs(null_beat_diffs) >= abs(obs_beat_diff)), "\n")
+
+# Linear regression: 3-year cumulative real wage growth (Nominal - CPI) by AI exposure and Collar Tier
+lm_q2_real <- lm(Real_Wage_Growth_22_25 ~ AI_Exposure + Collar_Type, data = project_df)
+summary(lm_q2_real)
+```
+
+
+
+# Question 3: 2025 Within-Occupation Wage Inequality (P90 / P10 Ratio)
+
+```{r q3-analysis}
+df_q3 <- project_df %>%
+  filter(!is.na(Wage_Ratio_90_10))
+
+# Summary table comparing 2025 P90/P10 ratio by AI exposure level
+q3_summary <- df_q3 %>%
+  group_by(Exposure_Level) %>%
+  summarise(
+    Count        = n(),
+    Mean_Ratio   = round(mean(Wage_Ratio_90_10), 3),
+    SD_Ratio     = round(sd(Wage_Ratio_90_10), 3),
+    Median_Ratio = round(median(Wage_Ratio_90_10), 3)
+  )
+kable(q3_summary, caption = "Question 3: 2025 Within-Occupation P90/P10 Wage Ratio by AI Exposure")
+
+# Permutation test for difference in mean 2025 P90/P10 ratio
+obs_ratio_diff <- mean(df_q3$Wage_Ratio_90_10[df_q3$Exposure_Level == "High_AI"]) - 
+                  mean(df_q3$Wage_Ratio_90_10[df_q3$Exposure_Level == "Low_AI"])
+
+set.seed(180)
+null_ratio_diffs <- numeric(1000)
+for (i in 1:1000) {
+  shuffled_exp <- sample(df_q3$Exposure_Level)
+  null_ratio_diffs[i] <- mean(df_q3$Wage_Ratio_90_10[shuffled_exp == "High_AI"]) - 
+                         mean(df_q3$Wage_Ratio_90_10[shuffled_exp == "Low_AI"])
+}
+cat("Q3 2025 Mean P90/P10 Ratio Diff:", round(obs_ratio_diff, 4), "| p-value:", 
+    mean(null_ratio_diffs >= obs_ratio_diff), "\n")
+
+# Multiple linear regression and multi-tier scatter plot
+lm_q3 <- lm(Wage_Ratio_90_10 ~ AI_Exposure + Collar_Type, data = df_q3)
+summary(lm_q3)
+
+ggplot(df_q3, aes(x = AI_Exposure, y = Wage_Ratio_90_10, color = Collar_Type)) +
+  geom_point(alpha = 0.45) +
+  geom_smooth(method = "lm", se = TRUE) +
+  labs(
+    title = "Q3: LLM Exposure vs. 2025 Within-Occupation Wage Inequality (P90/P10)",
+    subtitle = "Linear trends fitted across Blue, White, and Gold Collar occupations",
+    x = "Language Modeling AIOE Score",
+    y = "2025 Within-Occupation Wage Ratio (P90 / P10)",
+    color = "Collar Tier"
+  ) +
+  theme_minimal()
+```
+
+
+
+
+# Question 4: Bottom Floor vs. Top-End Expansion & the 2025 Wage Ceiling
+
+```{r q4-wage-ceiling}
+# Part A: 2025 Cross-sectional analysis of the wage ceiling (P90) vs. wage floor (P10)
+q4_level_summary <- project_df %>%
+  group_by(Exposure_Level) %>%
+  summarise(
+    Total_Occs       = n(),
+    Top_Coded_Count  = sum(Top_Coded_25 == "Top_Coded (>$239.2k)"),
+    Top_Coded_Pct    = round(mean(Top_Coded_25 == "Top_Coded (>$239.2k)") * 100, 2),
+    Mean_P10_Floor   = round(mean(A_PCT10_2025, na.rm = TRUE), 0),
+    Mean_P90_Ceiling = round(mean(A_PCT90_2025, na.rm = TRUE), 0)
+  )
+kable(q4_level_summary, caption = "Question 4A: 2025 Wage Floor (P10), Ceiling (P90), and Top-Coding Rate")
+
+# Compare linear regression slopes of AI_Exposure on 2025 P90 ceiling vs. P10 floor
+lm_q4_p90_level <- lm(A_PCT90_2025 ~ AI_Exposure + Collar_Type, data = project_df)
+lm_q4_p10_level <- lm(A_PCT10_2025 ~ AI_Exposure + Collar_Type, data = project_df)
+summary(lm_q4_p90_level)
+summary(lm_q4_p10_level)
+```
+
+```{r q4-growth-decomposition}
+# Part B: 2022-2025 wage growth decomposition (Bottom P10 growth vs. Top P90 growth)
+df_q4_growth <- project_df %>%
+  filter(!is.na(P10_Growth_22_25), !is.na(P90_Growth_22_25))
+
+q4_growth_summary <- df_q4_growth %>%
+  group_by(Exposure_Level) %>%
+  summarise(
+    Count             = n(),
+    Mean_P10_Growth   = round(mean(P10_Growth_22_25), 2),
+    Median_P10_Growth = round(median(P10_Growth_22_25), 2),
+    Mean_P90_Growth   = round(mean(P90_Growth_22_25), 2),
+    Median_P90_Growth = round(median(P90_Growth_22_25), 2)
+  )
+kable(q4_growth_summary, caption = "Question 4B: 2022-2025 Wage Growth at Bottom (P10) vs. Top (P90)")
+
+# Permutation tests for 2022-2025 P10 growth and P90 growth differences
+obs_p10_g_diff <- mean(df_q4_growth$P10_Growth_22_25[df_q4_growth$Exposure_Level == "High_AI"]) - 
+                  mean(df_q4_growth$P10_Growth_22_25[df_q4_growth$Exposure_Level == "Low_AI"])
+obs_p90_g_diff <- mean(df_q4_growth$P90_Growth_22_25[df_q4_growth$Exposure_Level == "High_AI"]) - 
+                  mean(df_q4_growth$P90_Growth_22_25[df_q4_growth$Exposure_Level == "Low_AI"])
+
+set.seed(180)
+null_p10_g <- numeric(1000)
+null_p90_g <- numeric(1000)
+for (i in 1:1000) {
+  shuffled_exp <- sample(df_q4_growth$Exposure_Level)
+  null_p10_g[i] <- mean(df_q4_growth$P10_Growth_22_25[shuffled_exp == "High_AI"]) - 
+                   mean(df_q4_growth$P10_Growth_22_25[shuffled_exp == "Low_AI"])
+  null_p90_g[i] <- mean(df_q4_growth$P90_Growth_22_25[shuffled_exp == "High_AI"]) - 
+                   mean(df_q4_growth$P90_Growth_22_25[shuffled_exp == "Low_AI"])
+}
+
+cat("Q4 2022-2025 Mean P10 (Bottom) Growth Diff:", round(obs_p10_g_diff, 3), "% | p-value:", 
+    mean(abs(null_p10_g) >= abs(obs_p10_g_diff)), "\n")
+cat("Q4 2022-2025 Mean P90 (Top) Growth Diff:", round(obs_p90_g_diff, 3), "% | p-value:", 
+    mean(abs(null_p90_g) >= abs(obs_p90_g_diff)), "\n")
+
+# Multiple linear regressions comparing AI impact on P10 growth vs. P90 growth
+lm_q4_p10_growth <- lm(P10_Growth_22_25 ~ AI_Exposure + Collar_Type, data = df_q4_growth)
+lm_q4_p90_growth <- lm(P90_Growth_22_25 ~ AI_Exposure + Collar_Type, data = df_q4_growth)
+summary(lm_q4_p10_growth)
+summary(lm_q4_p90_growth)
+
+# Visual comparison: 2025 P90 Ceiling vs. P10 Floor across AI Exposure
+ggplot(project_df, aes(x = AI_Exposure)) +
+  geom_point(aes(y = A_PCT90_2025, color = "Top 10% Ceiling (P90)"), alpha = 0.35) +
+  geom_smooth(aes(y = A_PCT90_2025, color = "Top 10% Ceiling (P90)"), method = "lm", se = FALSE) +
+  geom_point(aes(y = A_PCT10_2025, color = "Bottom 10% Floor (P10)"), alpha = 0.35) +
+  geom_smooth(aes(y = A_PCT10_2025, color = "Bottom 10% Floor (P10)"), method = "lm", se = FALSE) +
+  labs(
+    title = "Q4: 2025 Top-End Expansion vs. Bottom-End Floor Across LLM Exposure",
+    subtitle = "Steeper slope at P90 shows occupational wage ceiling",
+    x = "Language Modeling AIOE Score",
+    y = "2025 Annual Wage ($)",
+    color = "Wage Percentile"
+  ) +
+  theme_minimal()
+```
