@@ -1,6 +1,6 @@
 # Beyond the Wage-Collapse Narrative: LLM Exposure, Inflation-Beating Reversals & Pay Inequality (2022–2025)
 
-**Author:** Lewis Liu (Michigan State University)  
+**Author:** Lewis Liu 
 **Tools:** R (`readxl`, `dplyr`, `ggplot2`, `knitr`), R Markdown  
 **Data:** U.S. BLS OEWS (May 2022–May 2025) & Language Modeling AIOE (`N = 670` detailed 6-digit SOC occupations)
 
